@@ -1,47 +1,263 @@
+
 import express from "express";
 import cors from "cors";
 import multer from "multer";
 import dotenv from "dotenv";
-import OpenAI from "openai";
+import sharp from "sharp";
+
 dotenv.config();
 
-const app=express();
+const app = express();
+
 app.use(cors());
 app.use(express.json());
-const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:8*1024*1024},fileFilter:(req,file,cb)=>{
-  const allowed=["image/png","image/jpeg","image/webp"];
-  cb(allowed.includes(file.mimetype)?null:new Error("Please upload a PNG, JPEG or WEBP image."),allowed.includes(file.mimetype));
-}});
-const categories=["Layout","Typography","Colour Contrast","Accessibility","UX"];
-const demo={
-  score:82,summary:"The interface has a clear foundation. A few refinements could improve readability, consistency and inclusive usability.",
-  categories:{
-    "Layout":[{issue:"Spacing between content sections may be inconsistent.",severity:"Medium",element:"Section spacing",fix:"Use a consistent spacing scale (for example 8, 16, 24 and 32px) and apply it across sections."}],
-    "Typography":[{issue:"Some text hierarchy could be more pronounced.",severity:"Low",element:"Headings and body copy",fix:"Differentiate headings with consistent size, weight and line-height. Keep body text comfortably readable."}],
-    "Colour Contrast":[{issue:"Some secondary text may have insufficient contrast.",severity:"High",element:"Secondary text",fix:"Check foreground/background combinations against WCAG contrast targets: 4.5:1 for normal text and 3:1 for large text."}],
-    "Accessibility":[{issue:"Image descriptions and keyboard focus states are not verifiable from a screenshot.",severity:"Medium",element:"Images and interactive controls",fix:"Provide meaningful alt text, visible focus states, keyboard navigation and accessible labels."}],
-    "UX":[{issue:"Primary actions could be made more visually prominent.",severity:"Low",element:"Primary action",fix:"Use a clear primary button style, action-oriented label and predictable placement."}]
-  }
-};
-app.get("/api/health",(req,res)=>res.json({ok:true,mode:process.env.OPENAI_API_KEY?"ai":"demo"}));
-app.post("/api/analyze",upload.single("image"),async(req,res)=>{
- try{
-   if(!req.file) return res.status(400).json({error:"Please upload an image to analyze."});
-   if(!process.env.OPENAI_API_KEY) return res.json({...demo,mode:"demo"});
-   const client=new OpenAI({apiKey:process.env.OPENAI_API_KEY});
-   const base64=req.file.buffer.toString("base64");
-   const prompt=`Review this screenshot as an expert UI/UX designer. Context: ${req.body.context||"Not provided"}. Evaluate Layout, Typography, Colour Contrast, Accessibility, and UX. Return ONLY valid JSON matching: {"score":integer 0-100,"summary":"short overview","categories":{"Layout":[{"issue":"...","severity":"High|Medium|Low","element":"...","fix":"..."}],"Typography":[],"Colour Contrast":[],"Accessibility":[],"UX":[]}}. Provide 1-3 specific observations per category. Be cautious: screenshot-only checks cannot confirm keyboard behavior, semantics, or actual measured contrast.`;
-   const response=await client.chat.completions.create({
-    model:process.env.OPENAI_MODEL||"gpt-4o-mini",temperature:0.2,
-    response_format:{type:"json_object"},
-    messages:[{role:"user",content:[{type:"text",text:prompt},{type:"image_url",image_url:{url:`data:${req.file.mimetype};base64,${base64}`,detail:"high"}}]}]
-   });
-   const result=JSON.parse(response.choices[0].message.content);
-   for(const cat of categories) if(!Array.isArray(result.categories?.[cat])) result.categories[cat]=[];
-   res.json({...result,mode:"ai"});
- }catch(err){console.error(err);res.status(500).json({error:err.message||"Analysis failed. Please try again."});}
+
+const categories = [
+  "Layout",
+  "Typography",
+  "Colour Contrast",
+  "Accessibility",
+  "UX",
+];
+
+const MODEL = process.env.OLLAMA_MODEL || "qwen2.5vl:3b";
+const OLLAMA_URL = process.env.OLLAMA_URL || "http://localhost:11434";
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 8 * 1024 * 1024,
+  },
+  fileFilter: (req, file, cb) => {
+    const allowed = ["image/png", "image/jpeg", "image/webp"];
+
+    if (allowed.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error("Please upload a PNG, JPEG or WEBP image."));
+    }
+  },
 });
-app.use((err,req,res,next)=>res.status(400).json({error:err.message||"Upload error"}));
+
+// Health check
+app.get("/api/health", async (req, res) => {
+  try {
+    const response = await fetch(`${OLLAMA_URL}/api/tags`);
+
+    if (!response.ok) {
+      return res.status(503).json({
+        ok: false,
+        mode: "local-ai",
+        error: "Ollama is not responding properly.",
+      });
+    }
+
+    const data = await response.json();
+
+    const modelAvailable = data.models?.some(
+      (model) => model.name === MODEL || model.name.startsWith(`${MODEL}:`)
+    );
+
+    res.json({
+      ok: true,
+      mode: "local-ai",
+      model: MODEL,
+      ollamaConnected: true,
+      modelAvailable,
+    });
+  } catch (err) {
+    res.status(503).json({
+      ok: false,
+      mode: "local-ai",
+      error: "Cannot connect to Ollama. Make sure Ollama is running.",
+    });
+  }
+});
+
+// UI screenshot analysis
+app.post("/api/analyze", upload.single("image"), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({
+        error: "Please upload an image to analyze.",
+      });
+    }
+
+    const resizedImage = await sharp(req.file.buffer)
+  .resize({
+    width: 768,
+    height: 768,
+    fit: "inside",
+    withoutEnlargement: true,
+  })
+  .jpeg({ quality: 75 })
+  .toBuffer();
+
+const base64 = resizedImage.toString("base64");
+
+    const prompt = `
+You are an expert UI/UX designer, usability analyst and accessibility reviewer.
+
+Analyze the ACTUAL uploaded website screenshot carefully.
+
+User-provided context:
+${req.body.context || "No context provided."}
+
+Analyze these five categories:
+
+1. Layout:
+Spacing, alignment, grouping, visual balance, grid structure, consistency and content density.
+
+2. Typography:
+Text hierarchy, font sizing, readability, line spacing, emphasis and text density.
+
+3. Colour Contrast:
+Visible text contrast, button contrast and readability.
+Do not claim measured contrast ratios unless actually measured.
+
+4. Accessibility:
+Visible accessibility barriers, small text, unclear labels, visual reliance on colour, confusing controls and missing visible indicators.
+Do not claim keyboard, screen reader or HTML semantic testing was performed.
+
+5. UX:
+Main purpose clarity, navigation, call-to-action clarity, task flow, user friction, cognitive load, trust, feedback and usability.
+
+IMPORTANT RULES:
+- Analyze the actual screenshot.
+- Mention specific visible elements, labels or positions.
+- Do not invent elements or problems.
+- Give 2 to 4 useful findings per category when justified.
+- If a category has no defensible finding, return an empty array.
+- Avoid repeating the same finding across categories.
+- UX findings must focus on usability, not simply visual styling.
+- Explain why each issue matters.
+- Give practical, specific solutions.
+- Severity must be High, Medium or Low.
+- Do not pretend to test features that cannot be verified from a screenshot.
+- Give an honest score from 0 to 100 based on the overall visible interface quality.
+
+Return ONLY valid JSON using this structure:
+
+{
+  "score": 0,
+  "summary": "Screenshot-specific summary",
+  "categories": {
+    "Layout": [],
+    "Typography": [],
+    "Colour Contrast": [],
+    "Accessibility": [],
+    "UX": []
+  }
+}
+
+Each finding must follow this format:
+
+{
+  "issue": "Specific observed problem",
+  "severity": "High|Medium|Low",
+  "element": "Visible element",
+  "fix": "Specific practical solution"
+}
+`;
+
+    const response = await fetch(`${OLLAMA_URL}/api/chat`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: MODEL,
+        stream: false,
+        format: "json",
+        messages: [
+          {
+            role: "user",
+            content: prompt,
+            images: [base64],
+          },
+        ],
+       options: {
+  temperature: 0.3,
+  num_ctx: 8192,
+  num_predict: 1500,
+},
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+
+      throw new Error(`Ollama error: ${errorText}`);
+    }
+
+    const aiData = await response.json();
+    const raw = aiData.message?.content;
+
+    if (!raw) {
+      throw new Error("Ollama returned an empty response.");
+    }
+
+    const result = JSON.parse(raw);
+
+    if (
+      !result.categories ||
+      typeof result.categories !== "object"
+    ) {
+      throw new Error("Invalid analysis returned by local AI.");
+    }
+
+    // Ensure all five categories exist
+    for (const cat of categories) {
+      if (!Array.isArray(result.categories[cat])) {
+        result.categories[cat] = [];
+      }
+
+      // Validate and clean findings
+      result.categories[cat] = result.categories[cat].map((item) => ({
+        issue: String(item.issue || "Observation unavailable."),
+        severity: ["High", "Medium", "Low"].includes(item.severity)
+          ? item.severity
+          : "Low",
+        element: String(item.element || "Interface"),
+        fix: String(item.fix || "Review this element manually."),
+      }));
+    }
+
+    // Validate score
+    result.score = Math.max(
+      0,
+      Math.min(100, Math.round(Number(result.score) || 0))
+    );
+
+    result.summary =
+      typeof result.summary === "string"
+        ? result.summary
+        : "Screenshot analysis completed.";
+
+    res.json({
+      ...result,
+      mode: "local-ai",
+    });
+
+  } catch (err) {
+    console.error("Analysis error:", err);
+
+    res.status(500).json({
+      error: err.message || "Analysis failed.",
+    });
+  }
+});
+
+// Handle upload and other errors
+app.use((err, req, res, next) => {
+  console.error("Server error:", err.message);
+
+  res.status(400).json({
+    error: err.message || "Something went wrong.",
+  });
+});
+
+// Start server
 const port = process.env.PORT || 5055;
 
 app.listen(port, () => {
